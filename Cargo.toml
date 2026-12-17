@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/passgate-core",
+    "crates/passgate-server",
+    "crates/passgate-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+fips204 = "0.4"
+hex = "0.4"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha3 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+zeroize = { version = "1.8", features = ["derive"] }

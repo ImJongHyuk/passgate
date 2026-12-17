@@ -1,0 +1,201 @@
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use passgate_core::{
+    Caveat, HybridKeypair, LeasePollResponse, LeaseRequestPayload, LeaseRequestResponse,
+    LeaseStatus, Macaroon, RevokeRequest, RootKey, SignedLeaseRequest,
+};
+use passgate_server::{build_router, AppState, ServerConfig, UpstreamTarget};
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+#[tokio::test]
+async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
+    // 1. Start mock upstream server asserting real Bearer secret arrives and pg1... never leaks
+    let expected_secret = "sk-real-upstream-secret-never-sent-to-agent";
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, body: Bytes| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(auth, format!("Bearer {expected_secret}"));
+            assert!(!auth.contains("pg1."));
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "echo_model": v["model"] })),
+            )
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(up_listener, upstream_app).await.unwrap();
+    });
+
+    // 2. Start passgate-server with registered hybrid P-256 + ML-DSA-65 device key
+    let kp = HybridKeypair::generate("w3-dev").unwrap();
+    let mut devices = HashMap::new();
+    devices.insert(kp.device_id.clone(), kp.public_key());
+
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        "openrouter".to_string(),
+        UpstreamTarget {
+            name: "openrouter".to_string(),
+            base_url: format!("http://{up_addr}"),
+            bearer_token: Zeroizing::new(expected_secret.to_string()),
+        },
+    );
+
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_addr = pg_listener.local_addr().unwrap();
+    let base_url = format!("http://localhost:{}", pg_addr.port());
+
+    let state = AppState::new(ServerConfig {
+        public_base_url: base_url.clone(),
+        rp_id: "localhost".to_string(),
+        max_lease_ttl_secs: 86400,
+        root_key: RootKey::generate(),
+        devices,
+        upstreams,
+        admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
+        bootstrap_token: None,
+    })
+    .unwrap();
+    tokio::spawn(async move {
+        axum::serve(pg_listener, build_router(state)).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 3. Device signs 24h lease request with P-256 + ML-DSA-65
+    let payload = LeaseRequestPayload {
+        device_id: "w3-dev".to_string(),
+        nonce: "nonce-1234567890".to_string(),
+        target: "openrouter".to_string(),
+        requested_ttl_secs: 86400,
+        caveats: vec![],
+        ts_unix: now,
+    };
+    let payload_json = serde_json::to_string(&payload).unwrap();
+    let sig = kp.sign(payload_json.as_bytes()).unwrap();
+
+    let req_resp: LeaseRequestResponse = client
+        .post(format!("{base_url}/v1/lease/request"))
+        .json(&SignedLeaseRequest {
+            payload_json,
+            signature: sig,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4. Approve lease -> poll 24h root Macaroon
+    client
+        .post(format!("{base_url}/v1/admin/approve/{}", req_resp.challenge_id))
+        .header("x-passgate-token", "test-admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let poll: LeasePollResponse = client
+        .get(format!("{base_url}/v1/lease/poll/{}", req_resp.challenge_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(poll.status, LeaseStatus::Approved);
+    let root_wire = poll.macaroon.unwrap();
+    let root_jti = poll.jti.unwrap();
+
+    // 5. Coordinator offline-attenuates a narrow worker sub-Macaroon (model + max_req=2)
+    let root_mac = Macaroon::decode(&root_wire).unwrap();
+    let worker_mac = root_mac
+        .attenuate(&[
+            Caveat::Exp(now + 1800),
+            Caveat::Model("google/gemini-4-neon".into()),
+            Caveat::MaxReq(2),
+        ])
+        .unwrap();
+    let worker_wire = worker_mac.encode().unwrap();
+
+    // 6. Allowed model succeeds twice (and upstream got the real secret)
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base_url}/proxy/openrouter/v1/chat/completions"))
+            .bearer_auth(&worker_wire)
+            .json(&serde_json::json!({ "model": "google/gemini-4-neon" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let j: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(j["echo_model"], "google/gemini-4-neon");
+    }
+
+    // 7. 3rd request over max_req=2 must fail with 403
+    let r3 = client
+        .post(format!("{base_url}/proxy/openrouter/v1/chat/completions"))
+        .bearer_auth(&worker_wire)
+        .json(&serde_json::json!({ "model": "google/gemini-4-neon" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::FORBIDDEN);
+
+    // 8. Disallowed model on a fresh sub-Macaroon must fail with 403
+    let worker2 = root_mac
+        .attenuate(&[Caveat::Model("google/gemini-4-neon".into())])
+        .unwrap()
+        .encode()
+        .unwrap();
+    let r_bad_model = client
+        .post(format!("{base_url}/proxy/openrouter/v1/chat/completions"))
+        .bearer_auth(&worker2)
+        .json(&serde_json::json!({ "model": "openai/expensive-model" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_model.status(), StatusCode::FORBIDDEN);
+
+    // 9. Instant revocation kills BOTH root Macaroon and attenuated worker sub-Macaroon (401)
+    client
+        .post(format!("{base_url}/v1/lease/revoke"))
+        .header("x-passgate-token", "test-admin-secret")
+        .json(&RevokeRequest { jti: root_jti })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    for tok in [&root_wire, &worker2] {
+        let rr = client
+            .post(format!("{base_url}/proxy/openrouter/v1/chat/completions"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "model": "google/gemini-4-neon" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rr.status(), StatusCode::UNAUTHORIZED);
+    }
+}
