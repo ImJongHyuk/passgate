@@ -1,0 +1,37 @@
+# Replace passgate.example.com with your domain (or DuckDNS subdomain).
+# Caddy provisions and renews Let's Encrypt TLS certificates automatically.
+#
+# Security boundary:
+# - Approval UI & WebAuthn Passkey routes -> approval-only listener (127.0.0.1:8788)
+# - Signed device lease & Macaroon proxy routes -> internal listener (127.0.0.1:8787)
+# - Admin/revoke/healthz routes (/v1/admin/*, /v1/lease/revoke, /healthz) are NEVER exposed
+#   externally; manage them over SSH loopback on the VPS only.
+passgate.example.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		-Server
+	}
+
+	# 1. Human Passkey approval (and one-time /register when --enable-register is enabled)
+	@approval {
+		path /approve/* /v1/passkey/* /register
+	}
+	handle @approval {
+		reverse_proxy 127.0.0.1:8788
+	}
+
+	# 2. Outbound agent proxy (HMAC-SHA3-256 Macaroon) & PQC-signed lease request/poll
+	@agent {
+		path /proxy/* /v1/lease/request /v1/lease/poll/*
+	}
+	handle @agent {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	# 3. Default-deny everything else (/v1/admin/*, /v1/lease/revoke, /healthz -> 404)
+	handle {
+		respond "not found" 404
+	}
+}

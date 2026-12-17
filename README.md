@@ -10,8 +10,19 @@ offline for individual workers.
 
 ## Crates
 - `passgate-core`: HMAC-SHA3-256 Macaroons, monotonic caveats (`exp`, `target`, `model`, `max_req`), P-256 + ML-DSA-65 hybrid signatures.
-- `passgate-server`: Axum reverse proxy, WebAuthn Passkey approval UI, instant `jti` revocation, TCP and Unix socket listeners.
+- `passgate-server`: Axum capability proxy, physical dual-listener split (`--listen` vs `--public-listen`), WebAuthn Passkey `/register` + `/approve` UI, sliding-window rate limit, strict security headers, atomic `0600` `--state-file` persistence, TCP and Unix socket listeners.
 - `passgate-cli`: `passgate` CLI (`keygen`, `request`, `attenuate`, `inspect`, `revoke`).
+
+## Dual-Listener Security Architecture
+Pass `--public-listen 127.0.0.1:8788` to physically isolate human approval traffic from internal proxy/admin routes:
+- **Internal listener** (`--listen 127.0.0.1:8787` + `--unix-socket`): `/proxy/*`, `/v1/lease/{request,poll,revoke}`, `/v1/admin/approve/*`, `/healthz`.
+- **Approval-only listener** (`--public-listen 127.0.0.1:8788`): `/approve/{id}`, `/v1/passkey/approve/*`, `/v1/passkey/deny/*` only (64 KiB body cap, rate limit, `CSP`/`X-Frame-Options: DENY`/`Referrer-Policy: no-referrer`/`Cache-Control: no-store`). `/register` is disabled (`404`) unless `--enable-register` is explicitly set during initial Passkey onboarding.
+
+## External VPS Deployment (Zero Inbound to Workstations)
+See `deploy/vps/`:
+- `Caddyfile.example`: Automatic Let's Encrypt HTTPS + strict route allowlist (`/v1/admin/*` and `/v1/lease/revoke` return `404` externally; manage via SSH loopback only).
+- `install-vps.sh`: Hardened systemd + locked `passgate` user + Caddy + UFW installer for Ubuntu/Debian (ARM64 or x86_64, e.g., Oracle Cloud Always Free ARM VM).
+- `Dockerfile` & `fly.toml.example`: Minimal container deployment (256 MB RAM).
 
 ## Quick Test
 ```bash

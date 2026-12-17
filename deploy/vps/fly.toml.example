@@ -1,0 +1,22 @@
+# Example Fly.io deployment config (copy to fly.toml and set your app name & domain).
+# Set secrets via: fly secrets set PASSGATE_ROOT_KEY_HEX=... PASSGATE_ADMIN_TOKEN=... PASSGATE_BOOTSTRAP_TOKEN=... OPENROUTER_API_KEY=...
+app = "passgate-example"
+primary_region = "nrt"
+
+[build]
+  dockerfile = "deploy/vps/Dockerfile"
+
+[mounts]
+  source = "passgate_state"
+  destination = "/var/lib/passgate"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
