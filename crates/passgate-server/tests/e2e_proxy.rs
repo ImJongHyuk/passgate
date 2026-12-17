@@ -57,15 +57,23 @@ async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
     let pg_addr = pg_listener.local_addr().unwrap();
     let base_url = format!("http://localhost:{}", pg_addr.port());
 
+    let state_path = std::env::temp_dir().join(format!(
+        "passgate-state-test-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&state_path);
+    let root_key = RootKey::generate();
+
     let state = AppState::new(ServerConfig {
         public_base_url: base_url.clone(),
         rp_id: "localhost".to_string(),
         max_lease_ttl_secs: 86400,
-        root_key: RootKey::generate(),
-        devices,
-        upstreams,
+        root_key: root_key.clone(),
+        devices: devices.clone(),
+        upstreams: upstreams.clone(),
         admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
         bootstrap_token: None,
+        state_file: Some(state_path.clone()),
     })
     .unwrap();
     tokio::spawn(async move {
@@ -198,4 +206,33 @@ async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
             .unwrap();
         assert_eq!(rr.status(), StatusCode::UNAUTHORIZED);
     }
+
+    // 10. Restart server with same root_key + state_file -> revocation MUST survive restart
+    let pg2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg2_port = pg2_listener.local_addr().unwrap().port();
+    let base2 = format!("http://localhost:{pg2_port}");
+    let state2 = AppState::new(ServerConfig {
+        public_base_url: base2.clone(),
+        rp_id: "localhost".to_string(),
+        max_lease_ttl_secs: 86400,
+        root_key,
+        devices,
+        upstreams,
+        admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
+        bootstrap_token: None,
+        state_file: Some(state_path.clone()),
+    })
+    .unwrap();
+    tokio::spawn(async move {
+        axum::serve(pg2_listener, build_router(state2)).await.unwrap();
+    });
+    let r_after_restart = client
+        .post(format!("{base2}/proxy/openrouter/v1/chat/completions"))
+        .bearer_auth(&root_wire)
+        .json(&serde_json::json!({ "model": "google/gemini-4-neon" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_after_restart.status(), StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_file(&state_path);
 }

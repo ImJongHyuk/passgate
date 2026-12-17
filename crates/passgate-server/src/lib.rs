@@ -11,6 +11,8 @@ use passgate_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -43,6 +45,43 @@ pub struct ServerConfig {
     pub upstreams: HashMap<String, UpstreamTarget>,
     pub admin_token: Option<Zeroizing<String>>,
     pub bootstrap_token: Option<Zeroizing<String>>,
+    pub state_file: Option<PathBuf>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedState {
+    passkeys: Vec<Passkey>,
+    revoked_jtis: Vec<String>,
+}
+
+fn load_persisted(path: &FsPath) -> Result<PersistedState, String> {
+    if !path.exists() {
+        return Ok(PersistedState::default());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read state_file: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse state_file: {e}"))
+}
+
+fn save_persisted(path: &FsPath, passkeys: &[Passkey], revoked: &HashSet<String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
+    }
+    let mut rev_vec: Vec<String> = revoked.iter().cloned().collect();
+    rev_vec.sort();
+    let payload = PersistedState {
+        passkeys: passkeys.to_vec(),
+        revoked_jtis: rev_vec,
+    };
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())? + "\n";
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, json).map_err(|e| format!("write state tmp: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod state tmp: {e}"))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename state_file: {e}"))
 }
 
 struct PendingChallenge {
@@ -72,6 +111,7 @@ pub struct AppState {
     pub upstreams: HashMap<String, UpstreamTarget>,
     pub admin_token: Option<Zeroizing<String>>,
     pub bootstrap_token: Option<Zeroizing<String>>,
+    pub state_file: Option<PathBuf>,
     pub webauthn: Webauthn,
     pub http: reqwest::Client,
     inner: RwLock<MutableState>,
@@ -92,6 +132,11 @@ impl AppState {
             .build()
             .map_err(|e| format!("http client build error: {e}"))?;
 
+        let persisted = match &cfg.state_file {
+            Some(p) => load_persisted(p)?,
+            None => PersistedState::default(),
+        };
+
         Ok(Arc::new(Self {
             public_base_url: cfg.public_base_url.trim_end_matches('/').to_string(),
             max_lease_ttl_secs: cfg.max_lease_ttl_secs,
@@ -100,18 +145,26 @@ impl AppState {
             upstreams: cfg.upstreams,
             admin_token: cfg.admin_token,
             bootstrap_token: cfg.bootstrap_token,
+            state_file: cfg.state_file,
             webauthn,
             http,
             inner: RwLock::new(MutableState {
                 challenges: HashMap::new(),
                 seen_nonces: HashSet::new(),
-                revoked_jtis: HashSet::new(),
+                revoked_jtis: persisted.revoked_jtis.into_iter().collect(),
                 request_counts: HashMap::new(),
-                passkeys: Vec::new(),
+                passkeys: persisted.passkeys,
                 reg_states: HashMap::new(),
                 auth_states: HashMap::new(),
             }),
         }))
+    }
+
+    fn persist_locked(&self, inner: &MutableState) -> Result<(), String> {
+        if let Some(p) = &self.state_file {
+            save_persisted(p, &inner.passkeys, &inner.revoked_jtis)?;
+        }
+        Ok(())
     }
 }
 
@@ -322,6 +375,9 @@ async fn lease_revoke(
     }
     let mut inner = st.inner.write().await;
     inner.revoked_jtis.insert(req.jti.clone());
+    if let Err(e) = st.persist_locked(&inner) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    }
     Json(serde_json::json!({ "revoked": true, "jti": req.jti })).into_response()
 }
 
@@ -375,7 +431,11 @@ async fn passkey_register_finish(
         .finish_passkey_registration(&req.credential, &reg_state)
     {
         Ok(pk) => {
-            st.inner.write().await.passkeys.push(pk);
+            let mut inner = st.inner.write().await;
+            inner.passkeys.push(pk);
+            if let Err(e) = st.persist_locked(&inner) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+            }
             Json(serde_json::json!({ "registered": true })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, format!("registration failed: {e}")).into_response(),
@@ -422,6 +482,7 @@ async fn passkey_approve_finish(
     for pk in &mut inner.passkeys {
         pk.update_credential(&auth_res);
     }
+    let _ = st.persist_locked(&inner);
     let Some(ch) = inner.challenges.get_mut(&challenge_id) else {
         return (StatusCode::NOT_FOUND, "unknown challenge_id").into_response();
     };

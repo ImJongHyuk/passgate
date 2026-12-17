@@ -45,6 +45,10 @@ struct Args {
     /// Optional one-time bootstrap token for WebAuthn passkey registration
     #[arg(long, env = "PASSGATE_BOOTSTRAP_TOKEN")]
     bootstrap_token: Option<String>,
+
+    /// Optional JSON file (mode 0600) to persist registered Passkeys and revoked jtis across restarts
+    #[arg(long, env = "PASSGATE_STATE_FILE")]
+    state_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         upstreams,
         admin_token: args.admin_token.map(Zeroizing::new),
         bootstrap_token: args.bootstrap_token.map(Zeroizing::new),
+        state_file: args.state_file,
     })?;
 
     let app = build_router(state);
