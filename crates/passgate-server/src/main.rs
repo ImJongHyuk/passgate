@@ -1,6 +1,9 @@
 use clap::Parser;
 use passgate_core::{HybridPublicKey, RootKey};
-use passgate_server::{build_router, AppState, ServerConfig, UpstreamTarget};
+use passgate_server::{
+    build_internal_router, build_public_router, build_router, AppState, ServerConfig,
+    UpstreamTarget,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -11,8 +14,13 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(name = "passgate-server", about = "2-of-2 Passkey + PQC Macaroon capability proxy")]
 struct Args {
+    /// Internal listener address (proxy, lease request/poll, admin). Keep on loopback/private net.
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: String,
+
+    /// Optional separate approval-only listener (mounts ONLY /approve/* and /v1/passkey/*, never /proxy or /v1/admin)
+    #[arg(long)]
+    public_listen: Option<String>,
 
     #[arg(long)]
     unix_socket: Option<PathBuf>,
@@ -25,6 +33,14 @@ struct Args {
 
     #[arg(long, default_value_t = 86400)]
     max_lease_ttl_secs: u64,
+
+    /// Enable /register and /v1/passkey/register/* endpoints (turn OFF after initial owner Passkey registration)
+    #[arg(long, default_value_t = false)]
+    enable_register: bool,
+
+    /// Sliding-window requests-per-minute limit on the public approval listener
+    #[arg(long, default_value_t = 60)]
+    public_rate_limit_per_min: usize,
 
     /// JSON file listing registered HybridPublicKey objects (array or single object)
     #[arg(long)]
@@ -111,9 +127,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_token: args.admin_token.map(Zeroizing::new),
         bootstrap_token: args.bootstrap_token.map(Zeroizing::new),
         state_file: args.state_file,
+        enable_register: args.enable_register,
+        public_rate_limit_per_min: args.public_rate_limit_per_min,
     })?;
 
-    let app = build_router(state);
+    let internal_app = if args.public_listen.is_some() {
+        build_internal_router(state.clone())
+    } else {
+        build_router(state.clone())
+    };
+
+    if let Some(pub_addr) = args.public_listen {
+        let pub_listener = tokio::net::TcpListener::bind(&pub_addr).await?;
+        let pub_app = build_public_router(state.clone());
+        tracing::info!(
+            "passgate-server approval-only listener on http://{} (register={})",
+            pub_addr,
+            args.enable_register
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_app).await;
+        });
+    }
 
     if let Some(sock_path) = args.unix_socket {
         #[cfg(unix)]
@@ -125,7 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uds = tokio::net::UnixListener::bind(&sock_path)?;
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660))?;
             tracing::info!("passgate-server listening on unix:{}", sock_path.display());
-            let app_uds = app.clone();
+            let app_uds = internal_app.clone();
             tokio::spawn(async move {
                 let _ = axum::serve(uds, app_uds).await;
             });
@@ -134,6 +169,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("passgate-server listening on http://{}", args.listen);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, internal_app).await?;
     Ok(())
 }

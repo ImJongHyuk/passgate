@@ -6,7 +6,10 @@ use passgate_core::{
     Caveat, HybridKeypair, LeasePollResponse, LeaseRequestPayload, LeaseRequestResponse,
     LeaseStatus, Macaroon, RevokeRequest, RootKey, SignedLeaseRequest,
 };
-use passgate_server::{build_router, AppState, ServerConfig, UpstreamTarget};
+use passgate_server::{
+    build_internal_router, build_public_router, build_router, AppState, ServerConfig,
+    UpstreamTarget,
+};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -74,6 +77,8 @@ async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
         admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
         bootstrap_token: None,
         state_file: Some(state_path.clone()),
+        enable_register: false,
+        public_rate_limit_per_min: 60,
     })
     .unwrap();
     tokio::spawn(async move {
@@ -221,6 +226,8 @@ async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
         admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
         bootstrap_token: None,
         state_file: Some(state_path.clone()),
+        enable_register: false,
+        public_rate_limit_per_min: 60,
     })
     .unwrap();
     tokio::spawn(async move {
@@ -235,4 +242,166 @@ async fn full_e2e_hybrid_lease_attenuation_proxy_and_revoke() {
         .unwrap();
     assert_eq!(r_after_restart.status(), StatusCode::UNAUTHORIZED);
     let _ = std::fs::remove_file(&state_path);
+}
+
+#[tokio::test]
+async fn dual_listener_isolation_register_gate_and_rate_limit() {
+    let kp = HybridKeypair::generate("w3-dev").unwrap();
+    let mut devices = HashMap::new();
+    devices.insert(kp.device_id.clone(), kp.public_key());
+
+    let internal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let internal_addr = internal_listener.local_addr().unwrap();
+    let public_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public_addr = public_listener.local_addr().unwrap();
+
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        "openrouter".to_string(),
+        UpstreamTarget {
+            name: "openrouter".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            bearer_token: Zeroizing::new("dummy".to_string()),
+        },
+    );
+
+    let state = AppState::new(ServerConfig {
+        public_base_url: format!("http://localhost:{}", public_addr.port()),
+        rp_id: "localhost".to_string(),
+        max_lease_ttl_secs: 86400,
+        root_key: RootKey::generate(),
+        devices: devices.clone(),
+        upstreams,
+        admin_token: Some(Zeroizing::new("admin-secret".to_string())),
+        bootstrap_token: Some(Zeroizing::new("boot-secret".to_string())),
+        state_file: None,
+        enable_register: false,
+        public_rate_limit_per_min: 10,
+    })
+    .unwrap();
+
+    let st_int = state.clone();
+    tokio::spawn(async move {
+        axum::serve(internal_listener, build_internal_router(st_int))
+            .await
+            .unwrap();
+    });
+    tokio::spawn(async move {
+        axum::serve(public_listener, build_public_router(state))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let pub_base = format!("http://{public_addr}");
+    let int_base = format!("http://{internal_addr}");
+
+    // 1. Public listener MUST return 404 for all internal/admin/proxy/register routes
+    for path in [
+        "/healthz",
+        "/proxy/openrouter/api/v1/chat/completions",
+        "/v1/admin/approve/fake-id",
+        "/v1/lease/request",
+        "/v1/lease/poll/fake-id",
+        "/v1/lease/revoke",
+        "/register",
+        "/v1/passkey/register/start",
+    ] {
+        let r = client.get(format!("{pub_base}{path}")).send().await.unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::NOT_FOUND,
+            "public listener must not expose {path}"
+        );
+        assert_eq!(r.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(r.headers().get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    }
+
+    // 2. Create real challenge on internal listener -> public /approve/{id} returns 200 + strict headers
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = LeaseRequestPayload {
+        device_id: "w3-dev".to_string(),
+        nonce: "nonce-dual-001".to_string(),
+        target: "openrouter".to_string(),
+        requested_ttl_secs: 3600,
+        caveats: vec![],
+        ts_unix: now,
+    };
+    let payload_json = serde_json::to_string(&payload).unwrap();
+    let sig = kp.sign(payload_json.as_bytes()).unwrap();
+    let req_resp: LeaseRequestResponse = client
+        .post(format!("{int_base}/v1/lease/request"))
+        .json(&SignedLeaseRequest {
+            payload_json,
+            signature: sig,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let approve_resp = client
+        .get(format!("{pub_base}/approve/{}", req_resp.challenge_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    assert!(approve_resp.headers().contains_key("content-security-policy"));
+    let html = approve_resp.text().await.unwrap();
+    assert!(html.contains("Approve with Passkey"));
+    assert!(!html.contains("pg1."));
+
+    // 3. Exceeding public_rate_limit_per_min (10) MUST trigger 429 Too Many Requests
+    // We already sent 9 requests (8 x 404 + 1 x /approve); 10th passes, 11th must be 429
+    let r10 = client
+        .get(format!("{pub_base}/approve/{}", req_resp.challenge_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r10.status(), StatusCode::OK);
+    let r11 = client
+        .get(format!("{pub_base}/approve/{}", req_resp.challenge_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r11.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Separate listener with enable_register=true serves GET /register (200)
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let reg_state = AppState::new(ServerConfig {
+        public_base_url: format!("http://localhost:{}", reg_addr.port()),
+        rp_id: "localhost".to_string(),
+        max_lease_ttl_secs: 86400,
+        root_key: RootKey::generate(),
+        devices,
+        upstreams: HashMap::new(),
+        admin_token: None,
+        bootstrap_token: Some(Zeroizing::new("boot-secret".to_string())),
+        state_file: None,
+        enable_register: true,
+        public_rate_limit_per_min: 30,
+    })
+    .unwrap();
+    tokio::spawn(async move {
+        axum::serve(reg_listener, build_public_router(reg_state))
+            .await
+            .unwrap();
+    });
+    let reg_resp = client
+        .get(format!("http://{reg_addr}/register"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    assert_eq!(reg_resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(reg_resp.text().await.unwrap().contains("Register Owner Passkey"));
 }

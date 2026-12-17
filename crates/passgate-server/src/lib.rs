@@ -1,6 +1,7 @@
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -10,11 +11,11 @@ use passgate_core::{
     SignedLeaseRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use url::Url;
@@ -26,6 +27,8 @@ use webauthn_rs::prelude::{
 use zeroize::Zeroizing;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const PUBLIC_MAX_BODY_BYTES: usize = 64 * 1024;
+const DEFAULT_PUBLIC_RATE_LIMIT_PER_MIN: usize = 60;
 const CHALLENGE_TTL_SECS: u64 = 300;
 const CLOCK_SKEW_SECS: u64 = 120;
 
@@ -46,6 +49,8 @@ pub struct ServerConfig {
     pub admin_token: Option<Zeroizing<String>>,
     pub bootstrap_token: Option<Zeroizing<String>>,
     pub state_file: Option<PathBuf>,
+    pub enable_register: bool,
+    pub public_rate_limit_per_min: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -101,6 +106,7 @@ struct MutableState {
     passkeys: Vec<Passkey>,
     reg_states: HashMap<String, PasskeyRegistration>,
     auth_states: HashMap<String, PasskeyAuthentication>,
+    public_hits: VecDeque<Instant>,
 }
 
 pub struct AppState {
@@ -112,6 +118,8 @@ pub struct AppState {
     pub admin_token: Option<Zeroizing<String>>,
     pub bootstrap_token: Option<Zeroizing<String>>,
     pub state_file: Option<PathBuf>,
+    pub enable_register: bool,
+    pub public_rate_limit_per_min: usize,
     pub webauthn: Webauthn,
     pub http: reqwest::Client,
     inner: RwLock<MutableState>,
@@ -137,6 +145,12 @@ impl AppState {
             None => PersistedState::default(),
         };
 
+        let public_rate_limit_per_min = if cfg.public_rate_limit_per_min == 0 {
+            DEFAULT_PUBLIC_RATE_LIMIT_PER_MIN
+        } else {
+            cfg.public_rate_limit_per_min
+        };
+
         Ok(Arc::new(Self {
             public_base_url: cfg.public_base_url.trim_end_matches('/').to_string(),
             max_lease_ttl_secs: cfg.max_lease_ttl_secs,
@@ -146,6 +160,8 @@ impl AppState {
             admin_token: cfg.admin_token,
             bootstrap_token: cfg.bootstrap_token,
             state_file: cfg.state_file,
+            enable_register: cfg.enable_register,
+            public_rate_limit_per_min,
             webauthn,
             http,
             inner: RwLock::new(MutableState {
@@ -156,6 +172,7 @@ impl AppState {
                 passkeys: persisted.passkeys,
                 reg_states: HashMap::new(),
                 auth_states: HashMap::new(),
+                public_hits: VecDeque::new(),
             }),
         }))
     }
@@ -168,16 +185,24 @@ impl AppState {
     }
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
+/// Internal-only router: proxy, device lease request/poll, admin approve/revoke, healthz.
+/// Never expose this listener to untrusted networks or reverse proxies.
+pub fn build_internal_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/lease/request", post(lease_request))
         .route("/v1/lease/poll/{challenge_id}", get(lease_poll))
         .route("/v1/lease/revoke", post(lease_revoke))
         .route("/v1/admin/approve/{challenge_id}", post(admin_approve))
+        .route("/proxy/{target}/{*rest}", any(proxy_handler))
+        .with_state(state)
+}
+
+/// Public approval-only router: mounts ONLY Passkey approval/deny (and optionally `/register` when
+/// `--enable-register` is set). Proxy, lease polling, and admin endpoints are absent by design.
+pub fn build_public_router(state: Arc<AppState>) -> Router {
+    let mut router = Router::new()
         .route("/approve/{challenge_id}", get(approve_page))
-        .route("/v1/passkey/register/start", post(passkey_register_start))
-        .route("/v1/passkey/register/finish", post(passkey_register_finish))
         .route(
             "/v1/passkey/approve/{challenge_id}/start",
             post(passkey_approve_start),
@@ -186,9 +211,78 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/passkey/approve/{challenge_id}/finish",
             post(passkey_approve_finish),
         )
-        .route("/v1/passkey/deny/{challenge_id}", post(passkey_deny))
-        .route("/proxy/{target}/{*rest}", any(proxy_handler))
+        .route("/v1/passkey/deny/{challenge_id}", post(passkey_deny));
+    if state.enable_register {
+        router = router
+            .route("/register", get(register_page))
+            .route("/v1/passkey/register/start", post(passkey_register_start))
+            .route("/v1/passkey/register/finish", post(passkey_register_finish));
+    }
+    router
+        .layer(DefaultBodyLimit::max(PUBLIC_MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            public_guard_middleware,
+        ))
         .with_state(state)
+}
+
+/// Combined single-listener router for local dev / single-port deployments.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    build_internal_router(state.clone()).merge(build_public_router(state))
+}
+
+async fn public_guard_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut inner = st.inner.write().await;
+        while let Some(&front) = inner.public_hits.front() {
+            if now.duration_since(front) > window {
+                inner.public_hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if inner.public_hits.len() >= st.public_rate_limit_per_min {
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+            attach_security_headers(resp.headers_mut());
+            return resp;
+        }
+        inner.public_hits.push_back(now);
+    }
+    let mut resp = next.run(req).await;
+    attach_security_headers(resp.headers_mut());
+    resp
+}
+
+fn attach_security_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
 }
 
 fn now_unix() -> u64 {
@@ -576,6 +670,58 @@ async function deny() {{
 </script></body></html>"#,
         ch.status
     );
+    Html(html).into_response()
+}
+
+async fn register_page() -> Response {
+    let html = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>passgate — Register Passkey</title>
+<style>body{font-family:system-ui,sans-serif;max-width:460px;margin:2rem auto;padding:1rem;background:#0f172a;color:#e2e8f0}
+.card{background:#1e293b;border-radius:12px;padding:1.25rem}input{width:100%;box-sizing:border-box;padding:.75rem;margin-top:.5rem;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:.95rem}
+button{width:100%;padding:.85rem;margin-top:.85rem;border:0;border-radius:8px;font-size:1rem;font-weight:600;cursor:pointer;background:#38bdf8;color:#082f49}
+pre{white-space:pre-wrap;word-break:break-word}</style></head>
+<body><div class="card"><h2>Register Owner Passkey</h2>
+<p>Enter the one-time bootstrap token, then tap Register Passkey. Disable <code>--enable-register</code> immediately after registration.</p>
+<input id="tok" type="password" placeholder="Bootstrap token" autocomplete="off">
+<button onclick="register()">Register Passkey</button>
+<pre id="out"></pre></div>
+<script>
+const b64uToBuf = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const bufToB64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+async function register() {
+  const out = document.getElementById('out');
+  const tok = document.getElementById('tok').value.trim();
+  if (!tok) { out.textContent = 'Bootstrap token required'; return; }
+  try {
+    const r = await fetch('/v1/passkey/register/start', {method:'POST', headers:{'x-passgate-token': tok}});
+    if (!r.ok) { out.textContent = await r.text(); return; }
+    const { reg_id, options } = await r.json();
+    options.publicKey.challenge = b64uToBuf(options.publicKey.challenge);
+    options.publicKey.user.id = b64uToBuf(options.publicKey.user.id);
+    if (options.publicKey.excludeCredentials) {
+      options.publicKey.excludeCredentials = options.publicKey.excludeCredentials.map(c => ({...c, id: b64uToBuf(c.id)}));
+    }
+    const cred = await navigator.credentials.create(options);
+    const body = {
+      reg_id,
+      credential: {
+        id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type,
+        response: {
+          attestationObject: bufToB64u(cred.response.attestationObject),
+          clientDataJSON: bufToB64u(cred.response.clientDataJSON)
+        }
+      }
+    };
+    const f = await fetch('/v1/passkey/register/finish', {
+      method:'POST',
+      headers:{'content-type':'application/json', 'x-passgate-token': tok},
+      body: JSON.stringify(body)
+    });
+    out.textContent = await f.text();
+  } catch (e) { out.textContent = String(e); }
+}
+</script></body></html>"#;
     Html(html).into_response()
 }
 
