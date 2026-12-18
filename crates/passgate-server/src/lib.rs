@@ -68,6 +68,8 @@ fn load_persisted(path: &FsPath) -> Result<PersistedState, String> {
 }
 
 fn save_persisted(path: &FsPath, passkeys: &[Passkey], revoked: &HashSet<String>) -> Result<(), String> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
     }
@@ -79,13 +81,19 @@ fn save_persisted(path: &FsPath, passkeys: &[Passkey], revoked: &HashSet<String>
     };
     let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())? + "\n";
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, json).map_err(|e| format!("write state tmp: {e}"))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod state tmp: {e}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&tmp).map_err(|e| format!("open state tmp: {e}"))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| format!("write state tmp: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("sync state tmp: {e}"))?;
+    drop(file);
     fs::rename(&tmp, path).map_err(|e| format!("rename state_file: {e}"))
 }
 
