@@ -405,3 +405,111 @@ async fn dual_listener_isolation_register_gate_and_rate_limit() {
     assert_eq!(reg_resp.headers().get("x-frame-options").unwrap(), "DENY");
     assert!(reg_resp.text().await.unwrap().contains("Register Owner Passkey"));
 }
+
+#[tokio::test]
+async fn approved_lease_is_cut_to_max_lease_ttl_secs() {
+    // A device may ask for any length; the approved lease never outlasts the server cap.
+    let kp = HybridKeypair::generate("cap-dev").unwrap();
+    let mut devices = HashMap::new();
+    devices.insert(kp.device_id.clone(), kp.public_key());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let state = AppState::new(ServerConfig {
+        public_base_url: base_url.clone(),
+        rp_id: "localhost".to_string(),
+        max_lease_ttl_secs: 3600,
+        root_key: RootKey::generate(),
+        devices,
+        upstreams: HashMap::from([(
+            "openrouter".to_string(),
+            UpstreamTarget {
+                name: "openrouter".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                bearer_token: Zeroizing::new("unused".to_string()),
+            },
+        )]),
+        admin_token: Some(Zeroizing::new("test-admin-secret".to_string())),
+        bootstrap_token: None,
+        state_file: None,
+        enable_register: false,
+        public_rate_limit_per_min: 60,
+    })
+    .unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    for (nonce, requested, granted, shown) in [
+        ("nonce-cap-0001", 7 * 86400, 3600, "1.0h"),
+        ("nonce-cap-0002", 1800, 1800, "0.5h"),
+    ] {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let payload_json = serde_json::to_string(&LeaseRequestPayload {
+            device_id: "cap-dev".to_string(),
+            nonce: nonce.to_string(),
+            target: "openrouter".to_string(),
+            requested_ttl_secs: requested,
+            caveats: vec![],
+            ts_unix: now,
+        })
+        .unwrap();
+        let signature = kp.sign(payload_json.as_bytes()).unwrap();
+        let req: LeaseRequestResponse = client
+            .post(format!("{base_url}/v1/lease/request"))
+            .json(&SignedLeaseRequest {
+                payload_json,
+                signature,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // The approval page shows the length that will be granted.
+        let page = client
+            .get(format!("{base_url}/approve/{}", req.challenge_id))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            page.contains(&format!("<b>Duration:</b> {shown}")),
+            "approval page for {requested}s should show {shown}"
+        );
+        client
+            .post(format!("{base_url}/v1/admin/approve/{}", req.challenge_id))
+            .header("x-passgate-token", "test-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let poll: LeasePollResponse = client
+            .get(format!("{base_url}/v1/lease/poll/{}", req.challenge_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll.status, LeaseStatus::Approved);
+        let exp = poll.expires_at.unwrap();
+        assert!(
+            exp >= now + granted && exp <= now + granted + 5,
+            "requested {requested}s, expected about {granted}s, got {}s",
+            exp - now
+        );
+        let mac = Macaroon::decode(&poll.macaroon.unwrap()).unwrap();
+        assert_eq!(mac.effective_exp(), Some(exp));
+    }
+}

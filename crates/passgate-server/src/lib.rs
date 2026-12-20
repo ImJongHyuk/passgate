@@ -417,6 +417,11 @@ async fn lease_poll(
     .into_response()
 }
 
+/// The lease length an approval grants: what was asked for, cut to the server cap.
+fn granted_ttl_secs(st: &AppState, requested_ttl_secs: u64) -> u64 {
+    requested_ttl_secs.clamp(60, st.max_lease_ttl_secs)
+}
+
 fn finalize_approval(st: &AppState, ch: &mut PendingChallenge, now: u64) -> Result<(), String> {
     if ch.status != LeaseStatus::Pending {
         return Err(format!("challenge already {:?}", ch.status));
@@ -425,8 +430,7 @@ fn finalize_approval(st: &AppState, ch: &mut PendingChallenge, now: u64) -> Resu
         ch.status = LeaseStatus::Expired;
         return Err("challenge expired".into());
     }
-    let ttl = ch.payload.requested_ttl_secs.clamp(60, st.max_lease_ttl_secs);
-    let lease_exp = now + ttl;
+    let lease_exp = now + granted_ttl_secs(st, ch.payload.requested_ttl_secs);
     let mut caveats = vec![
         Caveat::Exp(lease_exp),
         Caveat::Target(ch.payload.target.clone()),
@@ -623,7 +627,8 @@ async fn approve_page(
     };
     let dev = html_escape(&ch.payload.device_id);
     let tgt = html_escape(&ch.payload.target);
-    let ttl_h = ch.payload.requested_ttl_secs as f64 / 3600.0;
+    // Show the length the approval will grant, not the length that was asked for.
+    let ttl_h = granted_ttl_secs(&st, ch.payload.requested_ttl_secs) as f64 / 3600.0;
     let cavs = if ch.payload.caveats.is_empty() {
         "(none)".to_string()
     } else {

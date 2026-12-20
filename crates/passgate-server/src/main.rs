@@ -31,7 +31,8 @@ struct Args {
     #[arg(long, default_value = "localhost")]
     rp_id: String,
 
-    #[arg(long, default_value_t = 86400)]
+    /// Longest lease a human approval can grant; longer requests are cut to this
+    #[arg(long, env = "PASSGATE_MAX_LEASE_TTL_SECS", default_value_t = 86400)]
     max_lease_ttl_secs: u64,
 
     /// Enable /register and /v1/passkey/register/* endpoints (turn OFF after initial owner Passkey registration)
