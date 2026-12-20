@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# passgate-admin: approve passgate leases from a Mac with Touch ID.
+#
+# The admin token lives only in a sops file that a Secure Enclave age identity opens
+# (for example age-plugin-enclave, which asks for Touch ID). The token is never stored on
+# another host and never put in any process's argv: it travels over SSH stdin, and the
+# remote curl reads the header from stdin (-H @-).
+#
+# `lease` approves only the request this command just created on the agent host, so an
+# unseen request opened by someone else is never approved from here.
+#
+# Usage:
+#   passgate-admin lease [ttl_secs]       request a lease on the agent host, approve that same
+#                                         request (Touch ID), save it there atomically (0600)
+#   passgate-admin plan                   the length and end a new lease would get (no Touch ID)
+#   passgate-admin status [--json]        the agent host's current lease (no Touch ID)
+#   passgate-admin approve <challenge_id> approve a pending request by id (Touch ID)
+#   passgate-admin revoke <jti>           revoke a lease (Touch ID)
+#
+# Config: environment, or KEY=VALUE lines in ~/.config/passgate/admin.env
+#   PASSGATE_AGENT_SSH_HOST    ssh alias of the host where the agent and its device key run (required)
+#   PASSGATE_ADMIN_SSH_HOST    ssh alias of the host running passgate-server (default: the agent host)
+#   PASSGATE_SERVER            server URL as seen from the agent host (default http://127.0.0.1:8787)
+#   PASSGATE_ADMIN_URL         internal listener as seen from the admin host (default http://127.0.0.1:8787)
+#   PASSGATE_TARGET            upstream target name (default openrouter)
+#   PASSGATE_AGENT_KEY         device key on the agent host (default ~/.config/passgate/device.key.json)
+#   PASSGATE_AGENT_TOKEN_FILE  where the agent reads its lease (default ~/.local/state/passgate/<target>.tok)
+#   PASSGATE_VAULT             sops file holding PASSGATE_ADMIN_TOKEN (default ~/.config/sops/passgate.enc.env)
+#   SOPS_AGE_KEY_FILE          age identity that opens the vault (default ~/.config/age/enclave.txt)
+#   PASSGATE_LEASE_ANCHOR      leases end at this local weekday and time, "1 18:00" = Monday 18:00 (default)
+#   PASSGATE_LEASE_TZ_OFFSET   that local time's offset from UTC in seconds (default: this Mac's offset)
+#   PASSGATE_LEASE_MIN_AHEAD   the end is at least this many seconds away (default 172800), so a renewal
+#                              on Sunday lasts to the Monday after next: about 8 days, at most 9
+#   PASSGATE_LEASE_TTL         a fixed length instead of the anchor (unset by default)
+# The server cuts every lease to --max-lease-ttl-secs (PASSGATE_MAX_LEASE_TTL_SECS, default 86400);
+# raise it to 777600 for weekly leases. LEASE_CLAMPED says when the server cut a lease.
+set -euo pipefail
+CMD="${1:-}"
+ARG="${2:-}"
+
+CONF="${PASSGATE_ADMIN_CONF:-$HOME/.config/passgate/admin.env}"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+AGENT_HOST="${PASSGATE_AGENT_SSH_HOST:-}"
+ADMIN_HOST="${PASSGATE_ADMIN_SSH_HOST:-$AGENT_HOST}"
+SERVER_URL="${PASSGATE_SERVER:-http://127.0.0.1:8787}"
+ADMIN_URL="${PASSGATE_ADMIN_URL:-http://127.0.0.1:8787}"   # admin routes exist only on the internal listener
+TARGET="${PASSGATE_TARGET:-openrouter}"
+AGENT_KEY="${PASSGATE_AGENT_KEY:-}"            # empty: the remote side uses its own default path
+AGENT_TOKEN_FILE="${PASSGATE_AGENT_TOKEN_FILE:-}"
+VAULT="${PASSGATE_VAULT:-$HOME/.config/sops/passgate.enc.env}"
+export SOPS_AGE_KEY_FILE="${SOPS_AGE_KEY_FILE:-$HOME/.config/age/enclave.txt}"
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+die() { echo "passgate-admin: $*" >&2; exit 1; }
+need_id() { [[ "$1" =~ ^[A-Za-z0-9-]{8,80}$ ]] || die "invalid id: $1"; }
+need_host() { [ -n "$AGENT_HOST" ] || die "set PASSGATE_AGENT_SSH_HOST (environment or $CONF)"; }
+[[ "$TARGET" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "invalid PASSGATE_TARGET: $TARGET"
+
+# plan: "<ttl_secs> <end_epoch> <end, local>" for a lease requested now.
+plan() {
+  local off="${PASSGATE_LEASE_TZ_OFFSET:-}"
+  [ -n "$off" ] || off=$(date +%z | awk '{s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60)}')
+  python3 -I - "${PASSGATE_LEASE_ANCHOR:-1 18:00}" "${PASSGATE_LEASE_MIN_AHEAD:-172800}" "$off" <<'PY'
+import sys, time
+dow_s, hm = sys.argv[1].split()
+dow, (hh, mm), min_ahead, off = int(dow_s), map(int, hm.split(":")), int(sys.argv[2]), int(sys.argv[3])
+if not (1 <= dow <= 7 and 0 <= hh < 24 and 0 <= mm < 60 and 3600 <= min_ahead <= 7 * 86400):
+    sys.exit("bad PASSGATE_LEASE_ANCHOR or PASSGATE_LEASE_MIN_AHEAD")
+now = int(time.time())
+loc = now + off
+cand = loc - loc % 86400 + ((dow - (time.gmtime(loc).tm_wday + 1)) % 7) * 86400 + hh * 3600 + mm * 60
+while cand - loc < min_ahead:
+    cand += 7 * 86400
+end = cand - off
+print(end - now, end, time.strftime("%a %Y-%m-%d %H:%M", time.gmtime(end + off)))
+PY
+}
+
+# admin_call METHOD PATH [JSON_BODY]: open the vault (Touch ID) and call the admin API.
+admin_call() {
+  PASSGATE_ADMIN_HOST="$ADMIN_HOST" PASSGATE_CALL_METHOD="$1" PASSGATE_CALL_PATH="$2" \
+  PASSGATE_CALL_BODY="${3:-}" PASSGATE_CALL_URL="$ADMIN_URL" \
+    sops exec-env "$VAULT" "$(printf '%q' "$SELF") __admin_call"
+}
+
+case "$CMD" in
+  __admin_call)
+    # Runs inside `sops exec-env`, so PASSGATE_ADMIN_TOKEN exists only in this environment.
+    [ -n "${PASSGATE_ADMIN_TOKEN:-}" ] || die "PASSGATE_ADMIN_TOKEN missing from the vault"
+    remote="curl -fsS -X ${PASSGATE_CALL_METHOD} -H @-"
+    if [ -n "${PASSGATE_CALL_BODY:-}" ]; then
+      remote+=" -H 'Content-Type: application/json' -d '${PASSGATE_CALL_BODY}'"
+    fi
+    remote+=" '${PASSGATE_CALL_URL}${PASSGATE_CALL_PATH}'"
+    tok="$PASSGATE_ADMIN_TOKEN"; unset PASSGATE_ADMIN_TOKEN   # keep it out of ssh's environment
+    printf 'x-passgate-token: %s\n' "$tok" | "${SSH[@]}" "$PASSGATE_ADMIN_HOST" "$remote"   # printf is a builtin: no argv
+    unset tok
+    echo ""
+    ;;
+  lease)
+    need_host
+    if [ -n "$ARG" ]; then TTL="$ARG"
+    elif [ -n "${PASSGATE_LEASE_TTL:-}" ]; then TTL="$PASSGATE_LEASE_TTL"
+    else p=$(plan) || die "cannot compute the lease end"; read -r TTL _ <<<"$p"; fi
+    [[ "$TTL" =~ ^[0-9]{2,7}$ ]] || die "invalid ttl: $TTL"
+    # 1. The agent host asks for a lease with its device key; keep the id of the request we made.
+    CID=$("${SSH[@]}" "$AGENT_HOST" 'bash -s' -- "$SERVER_URL" "$TTL" "$TARGET" "$AGENT_KEY" <<'REQ' | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["challenge_id"])'
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+passgate request --server "$1" --key "${4:-$HOME/.config/passgate/device.key.json}" --target "$3" --ttl "$2"
+REQ
+    )
+    need_id "$CID"
+    # 2. Approve exactly that request (Touch ID opens the vault).
+    admin_call POST "/v1/admin/approve/$CID" >/dev/null
+    # 3. Collect the Macaroon on the agent host and swap it in atomically (0600).
+    "${SSH[@]}" "$AGENT_HOST" 'bash -s' -- "$SERVER_URL" "$CID" "$TTL" "$TARGET" "$AGENT_TOKEN_FILE" <<'SAVE'
+set -euo pipefail
+F="${5:-$HOME/.local/state/passgate/$4.tok}"
+D=$(dirname "$F")
+mkdir -p "$D"; chmod 700 "$D"
+umask 0177
+POLL=$(curl -fsS "$1/v1/lease/poll/$2")
+TMP=$(mktemp "$D/.lease.XXXXXX")
+trap 'rm -f "$TMP"' EXIT
+printf '%s' "$POLL" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["macaroon"])' > "$TMP"
+grep -q '^pg1\.' "$TMP" || { echo "LEASE_FAIL no macaroon in the poll result" >&2; exit 1; }
+mv -f "$TMP" "$F"
+trap - EXIT
+printf '%s' "$POLL" | python3 -I -c '
+import sys, json, time
+requested = int(sys.argv[1])
+d = json.load(sys.stdin)
+exp = int(d["expires_at"])
+print("LEASE_OK", "jti=" + str(d["jti"]), "expires_at=" + str(exp),
+      "(" + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp)) + ")")
+granted = exp - int(time.time())
+if granted < requested - 300:
+    print("LEASE_CLAMPED granted=%ds requested=%ds (raise the server cap, PASSGATE_MAX_LEASE_TTL_SECS)" % (granted, requested))
+' "$3"
+SAVE
+    ;;
+  plan)
+    p=$(plan) || die "cannot compute the lease end"
+    read -r ttl end end_local <<<"$p"
+    echo "PLAN ttl=${ttl} expires_at=${end} (${end_local})"
+    ;;
+  status)
+    need_host
+    # The agent host decodes its own lease with `passgate inspect`; the token stays there.
+    json=$("${SSH[@]}" "$AGENT_HOST" 'bash -s' -- "$TARGET" "$AGENT_TOKEN_FILE" <<'STATUS'
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+F="${2:-$HOME/.local/state/passgate/$1.tok}"
+[ -s "$F" ] || { echo '{}'; exit 0; }
+PASSGATE_TOKEN=$(tr -d '\r\n' < "$F") passgate inspect
+STATUS
+    ) || die "could not read the lease on $AGENT_HOST"
+    printf '%s' "$json" | python3 -I -c '
+import sys, json, time
+d = json.load(sys.stdin)
+exp = d.get("effective_exp")
+now = int(time.time())
+out = {"exp": exp, "remaining_s": None if exp is None else exp - now, "jti": d.get("jti")}
+if sys.argv[1] == "--json":
+    print(json.dumps(out))
+elif exp is None:
+    print("lease: none on the agent host")
+else:
+    rem = exp - now
+    state = "valid" if rem > 0 else "EXPIRED"
+    print("lease: %s; expires %s; remaining %dh%02dm; jti %s" % (
+        state, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp)), max(rem, 0) // 3600, max(rem, 0) % 3600 // 60, out["jti"]))
+' "${ARG:-}"
+    ;;
+  approve)
+    [ -n "$ARG" ] || die "usage: passgate-admin approve <challenge_id>"
+    need_id "$ARG"
+    need_host
+    admin_call POST "/v1/admin/approve/$ARG"
+    ;;
+  revoke)
+    [ -n "$ARG" ] || die "usage: passgate-admin revoke <jti>"
+    need_id "$ARG"
+    need_host
+    admin_call POST "/v1/lease/revoke" "{\"jti\":\"$ARG\"}"
+    ;;
+  *)
+    echo "usage: passgate-admin <lease [ttl_secs] | plan | status [--json] | approve <challenge_id> | revoke <jti>>" >&2
+    exit 2
+    ;;
+esac

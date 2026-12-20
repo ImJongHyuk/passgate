@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# passgate-lease-watch: keep an agent host's passgate lease alive without ever approving
+# blindly. launchd runs it every 10 minutes (see local.passgate-lease-watch.plist.example).
+#
+# It only reads the lease state. When less than the threshold is left (or the lease has
+# expired) and this Mac is unlocked with the lid open, so Touch ID works, it shows a dialog.
+# "Renew" runs `passgate-admin lease`: this Mac creates a request and approves only that
+# request with Touch ID. Requests opened elsewhere are never approved from here.
+#
+# With the default Monday 18:00 anchor in passgate-admin, the dialog first appears on Sunday
+# at 00:00 and weekday work never sees an expired lease.
+#
+#   passgate-lease-watch [--dry-run] [--force]
+#     --dry-run  print the decision and the dialog text; no dialog, no Touch ID
+#     --force    ask even if the lease is fresh (also: touch ~/.local/state/passgate-watch/force-once)
+#
+# Config (optional, KEY=VALUE): ~/.config/passgate/watch.env
+#   PASSGATE_WATCH_THRESHOLD      seconds left before asking (default 151200 = 42 h)
+#   PASSGATE_WATCH_SNOOZE         quiet time after "Later" while more than a day is left (default 21600)
+#   PASSGATE_WATCH_SNOOZE_URGENT  the same in the last day, or after expiry (default 3600)
+#   PASSGATE_LEASE_TTL            pass a fixed lease length instead of the anchor
+#   PASSGATE_ADMIN_BIN            passgate-admin to run (default: the one on PATH)
+# Log: ~/Library/Logs/passgate-lease-watch.log (no tokens; pg1. strings are scrubbed)
+set -uo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+ST="$HOME/.local/state/passgate-watch"
+LOG="$HOME/Library/Logs/passgate-lease-watch.log"
+mkdir -p "$ST" && chmod 700 "$ST"
+# shellcheck disable=SC1091
+[ -f "$HOME/.config/passgate/watch.env" ] && . "$HOME/.config/passgate/watch.env"
+LEASE_TTL="${PASSGATE_LEASE_TTL:-}"
+THRESHOLD="${PASSGATE_WATCH_THRESHOLD:-151200}"
+SNOOZE="${PASSGATE_WATCH_SNOOZE:-21600}"
+SNOOZE_URGENT="${PASSGATE_WATCH_SNOOZE_URGENT:-3600}"
+ADMIN="${PASSGATE_ADMIN_BIN:-passgate-admin}"
+
+DRY=0; FORCE=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;;
+    --force) FORCE=1 ;;
+    *) echo "usage: passgate-lease-watch [--dry-run] [--force]" >&2; exit 2 ;;
+  esac
+done
+
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" \
+    | sed -E 's/pg1\.[A-Za-z0-9_-]+/pg1.<redacted>/g' >> "$LOG"
+  [ "$DRY" = 1 ] && echo "$*"
+  return 0
+}
+notify() {  # notify TITLE TEXT
+  osascript - "$1" "$2" >/dev/null 2>&1 <<'OSA'
+on run argv
+  display notification (item 2 of argv) with title (item 1 of argv)
+end run
+OSA
+}
+
+if [ -f "$ST/force-once" ]; then rm -f "$ST/force-once"; FORCE=1; fi
+
+# One dialog at a time. A lock older than 20 minutes is stale.
+LOCK="$ST/lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +20 2>/dev/null)" ]; then
+    rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+now=$(date +%s)
+if [ "$FORCE" = 0 ] && [ -f "$ST/snooze-until" ]; then
+  until_ts=$(cat "$ST/snooze-until" 2>/dev/null || echo 0)
+  if [[ "$until_ts" =~ ^[0-9]+$ ]] && [ "$now" -lt "$until_ts" ]; then
+    [ "$DRY" = 1 ] && echo "skip: snoozed until $(date -r "$until_ts" '+%H:%M')"
+    exit 0
+  fi
+fi
+
+# Touch ID is off with the lid closed, and a dialog on a locked screen would wait unseen.
+if ioreg -r -k AppleClamshellState -d 1 2>/dev/null | grep -q '"AppleClamshellState" = Yes'; then
+  [ "$DRY" = 1 ] && echo "skip: lid closed"; exit 0
+fi
+locked=$(ioreg -n Root -d1 -a 2>/dev/null | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw -o - - 2>/dev/null || echo false)
+if [ "$locked" = "true" ]; then
+  [ "$DRY" = 1 ] && echo "skip: screen locked"; exit 0
+fi
+
+# Lease state from the agent host. Unreachable (VPN off?): stay quiet and try again later.
+status_json=$("$ADMIN" status --json 2>/dev/null) || status_json=""
+read -r rem exp_local <<<"$(printf '%s' "$status_json" | python3 -I -c '
+import json, sys, time
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("x x"); sys.exit()
+exp, rem = d.get("exp"), d.get("remaining_s")
+if exp is None or rem is None:
+    print("none none")
+else:
+    print(int(rem), time.strftime("%a_%m/%d_%H:%M", time.localtime(int(exp))))
+')"
+if [ "${rem:-x}" = "x" ]; then
+  [ "$DRY" = 1 ] && echo "skip: agent host unreachable or status unreadable"
+  exit 0
+fi
+
+if [ "$rem" = "none" ]; then
+  state_text="The agent host has no lease"; SNOOZE="$SNOOZE_URGENT"
+elif [ "$rem" -le 0 ]; then
+  h=$(( -rem / 3600 )); m=$(( (-rem % 3600) / 60 ))
+  state_text="The lease expired ${h}h ${m}m ago (${exp_local//_/ }). The agent cannot call its models"
+  SNOOZE="$SNOOZE_URGENT"
+else
+  if [ "$FORCE" = 0 ] && [ "$rem" -ge "$THRESHOLD" ]; then
+    [ "$DRY" = 1 ] && echo "fresh: ${rem}s left (threshold ${THRESHOLD}s); nothing to do"
+    exit 0
+  fi
+  d=$(( rem / 86400 )); h=$(( (rem % 86400) / 3600 )); m=$(( (rem % 3600) / 60 ))
+  if [ "$d" -gt 0 ]; then left="${d}d ${h}h"; else left="${h}h ${m}m"; fi
+  state_text="The lease has ${left} left (ends ${exp_local//_/ })"
+  [ "$rem" -le 86400 ] && SNOOZE="$SNOOZE_URGENT"
+fi
+
+if [ -n "$LEASE_TTL" ]; then
+  new_text="a new $(( LEASE_TTL / 3600 ))-hour lease"
+else
+  plan_end=$("$ADMIN" plan 2>/dev/null | sed -nE 's/^PLAN .*\((.*)\)$/\1/p')
+  new_text="a new lease until ${plan_end:-the next anchor}"
+fi
+MSG="passgate lease
+${state_text}.
+
+\"Renew\" asks for ${new_text} from this Mac and approves only that request with Touch ID.
+Requests opened elsewhere are never approved here."
+
+if [ "$DRY" = 1 ]; then
+  echo "would ask (rem=${rem}):"; echo "$MSG"; exit 0
+fi
+
+log "ask: rem=${rem} exp=${exp_local}"
+answer=$(osascript - "$MSG" 2>/dev/null <<'OSA'
+on run argv
+  set r to display dialog (item 1 of argv) with title "passgate" buttons {"Later", "Renew"} default button "Renew" cancel button "Later" giving up after 240 with icon caution
+  if gave up of r then return "gaveup"
+  return button returned of r
+end run
+OSA
+) || answer="later"
+
+if [ "$answer" != "Renew" ]; then
+  echo $(( now + SNOOZE )) > "$ST/snooze-until"
+  log "user chose: ${answer}; snoozed ${SNOOZE}s"
+  exit 0
+fi
+
+log "renewing via passgate-admin lease (Touch ID)"
+if [ -n "$LEASE_TTL" ]; then out=$("$ADMIN" lease "$LEASE_TTL" 2>&1); rc=$?; else out=$("$ADMIN" lease 2>&1); rc=$?; fi
+ok_line=$(printf '%s\n' "$out" | grep -E '^LEASE_OK ' | tail -1)
+if [ "$rc" = 0 ] && [ -n "$ok_line" ]; then
+  rm -f "$ST/snooze-until"
+  log "$ok_line"
+  until_txt=$(printf '%s' "$ok_line" | sed -E 's/.*\((.*)\).*/\1/')
+  clamp_line=$(printf '%s\n' "$out" | grep -E '^LEASE_CLAMPED ' | tail -1)
+  if [ -n "$clamp_line" ]; then
+    log "$clamp_line"
+    notify "passgate" "Lease renewed until ${until_txt}, shorter than asked: the server cap cut it."
+  else
+    notify "passgate" "Lease renewed until ${until_txt}."
+  fi
+else
+  echo $(( now + 900 )) > "$ST/snooze-until"
+  log "renew failed rc=${rc}: $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+  notify "passgate" "Lease renewal failed. Asking again in 15 minutes. Log: ~/Library/Logs/passgate-lease-watch.log"
+fi
+exit 0

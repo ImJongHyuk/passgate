@@ -4,9 +4,9 @@ Capability proxy and 2-of-2 lease gateway for AI coding agents.
 
 Upstream API keys stay inside `passgate-server` RAM and never enter an agent's
 environment. Devices authenticate lease requests with hybrid P-256 ECDSA +
-ML-DSA-65 (FIPS 204) signatures, humans approve 24-hour leases with a WebAuthn
-Passkey, and coordinators attenuate narrow short-lived HMAC-SHA3-256 Macaroons
-offline for individual workers.
+ML-DSA-65 (FIPS 204) signatures, humans approve time-limited leases (24 hours by
+default) with a WebAuthn Passkey, and coordinators attenuate narrow short-lived
+HMAC-SHA3-256 Macaroons offline for individual workers.
 
 ## Crates
 - `passgate-core`: HMAC-SHA3-256 Macaroons, monotonic caveats (`exp`, `target`, `model`, `max_req`), P-256 + ML-DSA-65 hybrid signatures.
@@ -23,6 +23,11 @@ See `deploy/vps/`:
 - `Caddyfile.example`: Automatic Let's Encrypt HTTPS + strict route allowlist (`/v1/admin/*` and `/v1/lease/revoke` return `404` externally; manage via SSH loopback only).
 - `install-vps.sh`: Hardened systemd + locked `passgate` user + Caddy + UFW installer for Ubuntu/Debian (ARM64 or x86_64, e.g., Oracle Cloud Always Free ARM VM).
 - `Dockerfile` & `fly.toml.example`: Minimal container deployment (256 MB RAM).
+
+## Lease Length and Renewal
+- Every approved lease is cut to `--max-lease-ttl-secs` (`PASSGATE_MAX_LEASE_TTL_SECS`, default `86400`). The approval page shows the length the approval grants, not the length that was asked for.
+- Set `PASSGATE_ROOT_KEY_HEX` (32 bytes, hex). Without it the server makes a new root key at every start and a restart ends every lease. `deploy/vps/install-vps.sh` writes one into `secrets.env` on first install.
+- `contrib/macos/`: approve leases from a Mac with Touch ID (admin token in a sops file opened by a Secure Enclave age identity) and get a reminder before a weekly lease ends.
 
 ## Quick Test
 ```bash

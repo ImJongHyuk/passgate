@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copy to ~/Library/LaunchAgents/local.passgate-lease-watch.plist, replace /Users/YOU,
+     then: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.passgate-lease-watch.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.passgate-lease-watch</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/YOU/.local/bin/passgate-lease-watch</string></array>
+  <key>StartInterval</key><integer>600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/passgate-lease-watch.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/passgate-lease-watch.out.log</string>
+</dict>
+</plist>
