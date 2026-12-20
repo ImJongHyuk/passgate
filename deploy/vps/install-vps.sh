@@ -24,6 +24,12 @@ install -d -m 700 -o passgate -g passgate /var/lib/passgate
 if [ ! -f /etc/passgate/secrets.env ]; then
   install -m 600 -o passgate -g passgate /dev/null /etc/passgate/secrets.env
 fi
+# Without a fixed root key the server makes a new one at every start, and every
+# lease issued before a restart stops working. Write one once; never print it.
+if ! grep -qE '^[[:space:]]*PASSGATE_ROOT_KEY_HEX=[0-9A-Fa-f]{64}' /etc/passgate/secrets.env; then
+  ( umask 077; printf 'PASSGATE_ROOT_KEY_HEX=%s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >> /etc/passgate/secrets.env )
+  echo "Generated PASSGATE_ROOT_KEY_HEX in /etc/passgate/secrets.env"
+fi
 
 REG_LINE=""
 if [ "${ENABLE_REGISTER:-0}" = "1" ]; then
@@ -33,7 +39,7 @@ fi
 {
 cat <<SYSUNIT
 [Unit]
-Description=passgate PQC + Passkey 24h Macaroon Proxy (external VPS)
+Description=passgate PQC + Passkey Macaroon lease proxy (external VPS)
 After=network-online.target
 Wants=network-online.target
 
@@ -94,7 +100,8 @@ if [ -s /etc/passgate/secrets.env ] && [ -s /etc/passgate/devices.json ] && [ -s
 else
   echo "Installed unit. Next:"
   echo "  1) Place /etc/passgate/devices.json and /etc/passgate/upstreams.json (0640 root:passgate)"
-  echo "  2) Populate /etc/passgate/secrets.env (0600 passgate:passgate)"
+  echo "  2) Populate /etc/passgate/secrets.env (0600 passgate:passgate): upstream keys, PASSGATE_ADMIN_TOKEN,"
+  echo "     and PASSGATE_MAX_LEASE_TTL_SECS if leases may outlast the 86400 s default"
   echo "  3) Register owner Passkey once: sudo ENABLE_REGISTER=1 $0 ${DOMAIN} /usr/local/bin/passgate-server"
   echo "  4) Disable registration: sudo $0 ${DOMAIN} /usr/local/bin/passgate-server"
 fi
