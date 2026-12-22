@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-server
+  labels: {app: api-server, app.kubernetes.io/part-of: platform, team: core}
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector: {matchLabels: {app: api-server}}
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+  template:
+    metadata:
+      labels: {app: api-server, team: core}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9090", checksum/config: 5f2b6c0e9d8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c}
+    spec:
+      serviceAccountName: api-server
+      initContainers:
+      - {name: wait-db, image: "registry.example.internal/tools/wait:1.4.2", command: [sh, -c, "until nc -z db 5432; do sleep 1; done"]}
+      containers:
+      - name: api-server
+        image: 111122223333.dkr.ecr.eu-example-1.amazonaws.com/platform/api-server:3.4.1
+        ports: [{containerPort: 8080, name: http}, {containerPort: 9090, name: metrics}]
+        env:
+        - {name: LOG_LEVEL, value: info}
+        - {name: DB_HOST, value: db.example.internal}
+        - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: api-server-db, key: password}}}
+        - {name: REDIS_URL, value: "redis://redis.example.internal:6379/0"}
+        - {name: KAFKA_BROKERS, value: "kafka-0.example.internal:9092,kafka-1.example.internal:9092"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.internal:4317"}
+        envFrom: [{configMapRef: {name: api-server-config}}]
+        resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {cpu: "2", memory: 4Gi}}
+        readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5, failureThreshold: 3}
+        livenessProbe: {httpGet: {path: /livez, port: http}, periodSeconds: 10, failureThreshold: 6}
+        volumeMounts: [{name: config, mountPath: /etc/api-server}, {name: ca, mountPath: /etc/ssl/custom, readOnly: true}]
+      volumes: [{name: config, configMap: {name: api-server-config}}, {name: ca, configMap: {name: ca-bundle}}]

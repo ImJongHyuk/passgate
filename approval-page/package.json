@@ -1,0 +1,6 @@
+{
+  "name": "passgate-approval-page",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test test/page.test.mjs" }
+}

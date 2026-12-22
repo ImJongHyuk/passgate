@@ -1,3 +1,5 @@
+mod action;
+
 use clap::{Parser, Subcommand};
 use passgate_core::{
     Caveat, HybridKeypair, LeasePollResponse, LeaseRequestPayload, LeaseRequestResponse,
@@ -6,6 +8,7 @@ use passgate_core::{
 use rand::RngCore;
 use std::fs;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -69,6 +72,15 @@ enum Cmd {
         #[arg(long, env = "PASSGATE_ADMIN_TOKEN")]
         admin_token: String,
     },
+    /// Ask for one exact operation, which passgate runs itself after a Passkey approval
+    #[command(subcommand, after_help = "Exit codes: 0 done or accepted, 1 error or refused, 10 denied, 11 expired, 12 changed, 13 failed, 14 unknown")]
+    Action(action::ActionCmd),
+    /// Hand over the code from the approval page (argument or stdin)
+    Answer {
+        #[command(flatten)]
+        server: action::Server,
+        code: Option<String>,
+    },
 }
 
 fn now_unix() -> u64 {
@@ -78,8 +90,9 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// One thread is enough here; the default would start one for every processor of the host.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Keygen {
@@ -148,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("approve at  : {}", resp.approval_url);
             if !wait {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -166,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(mac) = poll.macaroon {
                             println!("{mac}");
                         }
-                        return Ok(());
+                        return Ok(ExitCode::SUCCESS);
                     }
                     other => {
                         return Err(format!("lease request ended with status {:?}", other).into());
@@ -228,6 +241,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             println!("{resp}");
         }
+        Cmd::Action(cmd) => return action::action(cmd).await,
+        Cmd::Answer { server, code } => return action::answer(&server, code).await,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

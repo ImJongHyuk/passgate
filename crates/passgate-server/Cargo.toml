@@ -8,12 +8,17 @@ license.workspace = true
 axum = "0.8"
 base64.workspace = true
 clap.workspace = true
+flate2 = "1"
 hex.workspace = true
+p256.workspace = true
 passgate-core = { path = "../passgate-core" }
 rand.workspace = true
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 tracing = "0.1"
@@ -22,3 +27,6 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = "0.5"
 zeroize.workspace = true
+
+[dev-dependencies]
+webauthn-authenticator-rs = { version = "0.5.5", features = ["softpasskey"] }
