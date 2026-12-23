@@ -11,12 +11,16 @@ HMAC-SHA3-256 Macaroons offline for individual workers.
 ## Crates
 - `passgate-core`: HMAC-SHA3-256 Macaroons, monotonic caveats (`exp`, `target`, `model`, `max_req`), P-256 + ML-DSA-65 hybrid signatures.
 - `passgate-server`: Axum capability proxy, physical dual-listener split (`--listen` vs `--public-listen`), WebAuthn Passkey `/register` + `/approve` UI, sliding-window rate limit, strict security headers, atomic `0600` `--state-file` persistence, TCP and Unix socket listeners.
-- `passgate-cli`: `passgate` CLI (`keygen`, `request`, `attenuate`, `inspect`, `revoke`).
+- `passgate-cli`: `passgate` CLI (`keygen`, `request`, `attenuate`, `inspect`, `revoke`, `action`, `answer`).
 
 ## Dual-Listener Security Architecture
 Pass `--public-listen 127.0.0.1:8788` to physically isolate human approval traffic from internal proxy/admin routes:
 - **Internal listener** (`--listen 127.0.0.1:8787` + `--unix-socket`): `/proxy/*`, `/v1/lease/{request,poll,revoke}`, `/v1/admin/approve/*`, `/healthz`.
 - **Approval-only listener** (`--public-listen 127.0.0.1:8788`): `/approve/{id}`, `/v1/passkey/approve/*`, `/v1/passkey/deny/*` only (64 KiB body cap, rate limit, `CSP`/`X-Frame-Options: DENY`/`Referrer-Policy: no-referrer`/`Cache-Control: no-store`). `/register` is disabled (`404`) unless `--enable-register` is explicitly set during initial Passkey onboarding.
+
+## Approved Actions
+
+With `--page-url` and `--actions-file` a person approves one exact operation (copy one image to a new tag, or apply one Kubernetes manifest) with a Passkey, and passgate runs it once itself. No cloud credential is handed out. The request and the answer travel as a link and a code in a chat, so the host needs no public listener. Leases can use the same page. See [docs/approved-actions.md](docs/approved-actions.md).
 
 ## External VPS Deployment (Zero Inbound to Workstations)
 See `deploy/vps/`:

@@ -1,3 +1,8 @@
+pub mod actions;
+pub mod control;
+pub mod desk;
+pub mod page;
+
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -6,8 +11,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use passgate_core::{
-    Caveat, EvalContext, HybridPublicKey, LeasePollResponse, LeaseRequestPayload,
-    LeaseRequestResponse, LeaseStatus, Macaroon, PassgateError, RevokeRequest, RootKey,
+    AnswerRequest, AnswerResponse, Caveat, EvalContext, HybridPublicKey, HybridSignature,
+    LeasePollResponse, LeaseRequestPayload, LeaseRequestResponse, LeaseStatus, Macaroon, PassgateError, RevokeRequest, RootKey,
     SignedLeaseRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -53,10 +58,39 @@ pub struct ServerConfig {
     pub public_rate_limit_per_min: usize,
 }
 
+/// What a server can do beyond [`ServerConfig`]. The default is a server without any of it.
+#[derive(Default)]
+pub struct Options {
+    /// The static approval page and the file with the key that signs its links.
+    pub page: Option<page::Page>,
+    pub actions: Option<actions::policy::Policy>,
+    /// Leave `/v1/admin/approve` out, so that only a Passkey approves a lease.
+    pub disable_admin_approve: bool,
+    /// How long a lease request waits for an approval (default 300 seconds).
+    pub lease_window_secs: Option<u64>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct PersistedState {
     passkeys: Vec<Passkey>,
     revoked_jtis: Vec<String>,
+    /// Passkeys of the approval page. `passkeys` above belong to the local `/approve` page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    page_passkeys: Vec<desk::PagePasskey>,
+}
+
+const WORKER_THREADS: usize = 4;
+const MAX_BLOCKING_THREADS: usize = 4;
+
+/// The runtime of the server. Tokio's default is one worker for every processor, which on a large
+/// host is far more than this service needs. Nothing here computes for long: programs run as
+/// processes of their own and are awaited, and name lookups go to the blocking threads.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
 }
 
 fn load_persisted(path: &FsPath) -> Result<PersistedState, String> {
@@ -67,17 +101,18 @@ fn load_persisted(path: &FsPath) -> Result<PersistedState, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse state_file: {e}"))
 }
 
-fn save_persisted(path: &FsPath, passkeys: &[Passkey], revoked: &HashSet<String>) -> Result<(), String> {
+fn save_persisted(path: &FsPath, inner: &MutableState) -> Result<(), String> {
     use std::io::Write;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
     }
-    let mut rev_vec: Vec<String> = revoked.iter().cloned().collect();
+    let mut rev_vec: Vec<String> = inner.revoked_jtis.iter().cloned().collect();
     rev_vec.sort();
     let payload = PersistedState {
-        passkeys: passkeys.to_vec(),
+        passkeys: inner.passkeys.clone(),
         revoked_jtis: rev_vec,
+        page_passkeys: inner.page_passkeys.clone(),
     };
     let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())? + "\n";
     let tmp = path.with_extension("tmp");
@@ -112,9 +147,20 @@ struct MutableState {
     revoked_jtis: HashSet<String>,
     request_counts: HashMap<String, u64>,
     passkeys: Vec<Passkey>,
+    page_passkeys: Vec<desk::PagePasskey>,
     reg_states: HashMap<String, PasskeyRegistration>,
     auth_states: HashMap<String, PasskeyAuthentication>,
     public_hits: VecDeque<Instant>,
+}
+
+impl MutableState {
+    fn use_nonce(&mut self, device_id: &str, nonce: &str) -> Result<(), (StatusCode, String)> {
+        let nonce_key = format!("{device_id}:{nonce}");
+        if nonce.len() < 8 || !self.seen_nonces.insert(nonce_key) {
+            return Err((StatusCode::CONFLICT, "invalid or replayed nonce".into()));
+        }
+        Ok(())
+    }
 }
 
 pub struct AppState {
@@ -130,11 +176,31 @@ pub struct AppState {
     pub public_rate_limit_per_min: usize,
     pub webauthn: Webauthn,
     pub http: reqwest::Client,
+    desk: Option<desk::Desk>,
+    actions: Option<actions::Actions>,
+    disable_admin_approve: bool,
+    lease_window_secs: u64,
     inner: RwLock<MutableState>,
 }
 
 impl AppState {
     pub fn new(cfg: ServerConfig) -> Result<Arc<Self>, String> {
+        Self::with_options(cfg, Options::default())
+    }
+
+    /// Must run inside a Tokio runtime when `options.actions` is set.
+    pub fn with_options(cfg: ServerConfig, options: Options) -> Result<Arc<Self>, String> {
+        if options.actions.is_some() && options.page.is_none() {
+            return Err("actions need the approval page (--page-url)".into());
+        }
+        if options.page.is_some() && cfg.state_file.is_none() {
+            return Err("the approval page needs a state file for its Passkeys".into());
+        }
+        let (actions, requests) = match options.actions.map(actions::Actions::new).transpose()? {
+            Some((actions, requests)) => (Some(actions), requests),
+            None => (None, Vec::new()),
+        };
+        let desk = options.page.map(|p| desk::Desk::new(p, requests)).transpose()?;
         let origin = Url::parse(&cfg.public_base_url)
             .map_err(|e| format!("invalid public_base_url '{}': {e}", cfg.public_base_url))?;
         let webauthn = WebauthnBuilder::new(&cfg.rp_id, &origin)
@@ -159,7 +225,16 @@ impl AppState {
             cfg.public_rate_limit_per_min
         };
 
-        Ok(Arc::new(Self {
+        if let Some(desk) = &desk {
+            for p in persisted.page_passkeys.iter().filter(|p| p.rp_id != desk.rp_id()) {
+                tracing::warn!(
+                    "Passkey '{}' was made for {} and cannot approve on {}; register it again with `passgate-server passkey add`",
+                    p.label, p.rp_id, desk.rp_id()
+                );
+            }
+        }
+
+        let state = Arc::new(Self {
             public_base_url: cfg.public_base_url.trim_end_matches('/').to_string(),
             max_lease_ttl_secs: cfg.max_lease_ttl_secs,
             root_key: cfg.root_key,
@@ -172,22 +247,83 @@ impl AppState {
             public_rate_limit_per_min,
             webauthn,
             http,
+            desk,
+            actions,
+            disable_admin_approve: options.disable_admin_approve,
+            lease_window_secs: options.lease_window_secs.unwrap_or(CHALLENGE_TTL_SECS),
             inner: RwLock::new(MutableState {
                 challenges: HashMap::new(),
                 seen_nonces: HashSet::new(),
                 revoked_jtis: persisted.revoked_jtis.into_iter().collect(),
                 request_counts: HashMap::new(),
                 passkeys: persisted.passkeys,
+                page_passkeys: persisted.page_passkeys,
                 reg_states: HashMap::new(),
                 auth_states: HashMap::new(),
                 public_hits: VecDeque::new(),
             }),
-        }))
+        });
+        if state.actions.is_some() {
+            tokio::spawn(actions::housekeeping(Arc::downgrade(&state)));
+        }
+        Ok(state)
+    }
+
+    /// Checks that a registered device signed exactly these bytes just now.
+    fn check_device(
+        &self,
+        device_id: &str,
+        ts_unix: u64,
+        payload_json: &str,
+        signature: &HybridSignature,
+    ) -> Result<(), (StatusCode, String)> {
+        let Some(device_pk) = self.devices.get(device_id) else {
+            return Err((StatusCode::UNAUTHORIZED, "unknown device_id".into()));
+        };
+        if let Err(e) = device_pk.verify(payload_json.as_bytes(), signature) {
+            return Err((StatusCode::UNAUTHORIZED, format!("device signature rejected: {e}")));
+        }
+        if ts_unix.abs_diff(now_unix()) > CLOCK_SKEW_SECS {
+            return Err((StatusCode::UNAUTHORIZED, "request timestamp skew exceeded".into()));
+        }
+        Ok(())
+    }
+
+    /// One line in the audit file when actions are enabled, otherwise in the log.
+    fn audit(&self, event: serde_json::Value) {
+        tracing::info!(%event, "audit");
+        if let Some(Err(e)) = self.actions.as_ref().map(|a| a.audit(event)) {
+            tracing::error!("{e}");
+        }
+    }
+
+    /// Counts a request with a good signature for the page, whatever becomes of it.
+    fn note_request(&self, device: &str) {
+        if let Some(desk) = &self.desk {
+            desk.note_request(device, now_unix());
+        }
+    }
+
+    /// A verified Passkey answer for a lease.
+    async fn decide_lease(&self, id: &str, approved: bool) -> Result<&'static str, (StatusCode, String)> {
+        let mut inner = self.inner.write().await;
+        let Some(ch) = inner.challenges.get_mut(id) else {
+            return Err((StatusCode::NOT_FOUND, "unknown challenge_id".into()));
+        };
+        if approved {
+            finalize_approval(self, ch, now_unix()).map_err(|e| (StatusCode::CONFLICT, e))?;
+            return Ok("approved");
+        }
+        if ch.status != LeaseStatus::Pending {
+            return Err((StatusCode::CONFLICT, format!("challenge already {:?}", ch.status)));
+        }
+        ch.status = LeaseStatus::Denied;
+        Ok("denied")
     }
 
     fn persist_locked(&self, inner: &MutableState) -> Result<(), String> {
         if let Some(p) = &self.state_file {
-            save_persisted(p, &inner.passkeys, &inner.revoked_jtis)?;
+            save_persisted(p, inner)?;
         }
         Ok(())
     }
@@ -196,14 +332,25 @@ impl AppState {
 /// Internal-only router: proxy, device lease request/poll, admin approve/revoke, healthz.
 /// Never expose this listener to untrusted networks or reverse proxies.
 pub fn build_internal_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/lease/request", post(lease_request))
         .route("/v1/lease/poll/{challenge_id}", get(lease_poll))
         .route("/v1/lease/revoke", post(lease_revoke))
-        .route("/v1/admin/approve/{challenge_id}", post(admin_approve))
-        .route("/proxy/{target}/{*rest}", any(proxy_handler))
-        .with_state(state)
+        .route("/proxy/{target}/{*rest}", any(proxy_handler));
+    if !state.disable_admin_approve {
+        router = router.route("/v1/admin/approve/{challenge_id}", post(admin_approve));
+    }
+    if state.desk.is_some() {
+        router = router.route(
+            "/v1/answer",
+            post(answer).layer(DefaultBodyLimit::max(PUBLIC_MAX_BODY_BYTES)),
+        );
+    }
+    if state.actions.is_some() {
+        router = router.merge(actions::router());
+    }
+    router.with_state(state)
 }
 
 /// Public approval-only router: mounts ONLY Passkey approval/deny (and optionally `/register` when
@@ -343,18 +490,12 @@ async fn lease_request(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("bad payload_json: {e}")).into_response(),
     };
 
-    let Some(device_pk) = st.devices.get(&payload.device_id) else {
-        return (StatusCode::UNAUTHORIZED, "unknown device_id").into_response();
-    };
-
-    if let Err(e) = device_pk.verify(req.payload_json.as_bytes(), &req.signature) {
-        return (StatusCode::UNAUTHORIZED, format!("device signature rejected: {e}")).into_response();
+    if let Err(refusal) =
+        st.check_device(&payload.device_id, payload.ts_unix, &req.payload_json, &req.signature)
+    {
+        return refusal.into_response();
     }
-
     let now = now_unix();
-    if payload.ts_unix.abs_diff(now) > CLOCK_SKEW_SECS {
-        return (StatusCode::UNAUTHORIZED, "request timestamp skew exceeded").into_response();
-    }
 
     if !st.upstreams.contains_key(&payload.target) {
         return (StatusCode::BAD_REQUEST, "unknown target").into_response();
@@ -367,14 +508,46 @@ async fn lease_request(
     }
 
     let mut inner = st.inner.write().await;
-    let nonce_key = format!("{}:{}", payload.device_id, payload.nonce);
-    if payload.nonce.len() < 8 || !inner.seen_nonces.insert(nonce_key) {
-        return (StatusCode::CONFLICT, "invalid or replayed nonce").into_response();
+    if let Err(refusal) = inner.use_nonce(&payload.device_id, &payload.nonce) {
+        return refusal.into_response();
     }
+    st.note_request(&payload.device_id);
 
     let challenge_id = Uuid::new_v4().to_string();
-    let expires_at = now + CHALLENGE_TTL_SECS;
-    let approval_url = format!("{}/approve/{challenge_id}", st.public_base_url);
+    let expires_at = now + st.lease_window_secs;
+    let mut approval_url = format!("{}/approve/{challenge_id}", st.public_base_url);
+    if let Some(desk) = &st.desk {
+        let same_device = |ch: &&mut PendingChallenge| {
+            ch.status == LeaseStatus::Pending
+                && now <= ch.expires_at
+                && ch.payload.device_id == payload.device_id
+        };
+        let mut others = 0;
+        for ch in inner.challenges.values_mut().filter(same_device) {
+            let p = &ch.payload;
+            if (&p.target, p.requested_ttl_secs, &p.caveats)
+                == (&payload.target, payload.requested_ttl_secs, &payload.caveats)
+            {
+                // A newer identical request takes the place of the older one.
+                ch.status = LeaseStatus::Expired;
+            } else {
+                others += 1;
+            }
+        }
+        if others >= actions::MAX_WAITING_PER_DEVICE {
+            return (StatusCode::TOO_MANY_REQUESTS, "too many requests of this device are waiting")
+                .into_response();
+        }
+        let subject = desk::Subject::Lease(challenge_id.clone());
+        let view = lease_view(&st, &payload);
+        let device = &payload.device_id;
+        match desk.decision_link(&inner.page_passkeys, device, subject, expires_at, view) {
+            Ok((link, _)) => approval_url = link,
+            // The admin token can still approve this lease.
+            Err(e) if !st.disable_admin_approve => tracing::warn!("no page link for a lease: {e}"),
+            Err(e) => return (StatusCode::PRECONDITION_FAILED, e).into_response(),
+        }
+    }
 
     inner.challenges.insert(
         challenge_id.clone(),
@@ -415,6 +588,33 @@ async fn lease_poll(
         expires_at: ch.lease_expires_at,
     })
     .into_response()
+}
+
+fn lease_view(st: &AppState, payload: &LeaseRequestPayload) -> page::View {
+    let hours = granted_ttl_secs(st, payload.requested_ttl_secs) as f64 / 3600.0;
+    let caveats = if payload.caveats.is_empty() {
+        "(none)".to_string()
+    } else {
+        payload.caveats.join(", ")
+    };
+    page::View {
+        title: "Give out a lease".into(),
+        ..page::View::default()
+    }
+    .row("Target", &payload.target)
+    .row("Duration", format!("{hours:.1}h"))
+    .row("Caveats", caveats)
+}
+
+async fn answer(State(st): State<Arc<AppState>>, Json(req): Json<AnswerRequest>) -> Response {
+    match desk::answer(&st, &req.code).await {
+        Ok((message, request_id)) => Json(AnswerResponse {
+            message,
+            request_id,
+        })
+        .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 /// The lease length an approval grants: what was asked for, cut to the server cap.

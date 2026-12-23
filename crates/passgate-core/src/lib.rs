@@ -1,8 +1,15 @@
+pub mod action;
+pub mod answer;
 pub mod caveat;
 pub mod identity;
 pub mod macaroon;
 pub mod wire;
 
+pub use action::{
+    ActionRequestPayload, ActionStatus, ActionStatusResponse, AnswerRequest, AnswerResponse,
+    Operation, SignedActionRequest, ACTION_PURPOSE,
+};
+pub use answer::{Answer, AnswerKind};
 pub use caveat::{Caveat, EvalContext};
 pub use identity::{HybridKeypair, HybridPublicKey, HybridSignature, KeyBackend};
 pub use macaroon::{Macaroon, RootKey};

@@ -1,8 +1,8 @@
 use clap::Parser;
 use passgate_core::{HybridPublicKey, RootKey};
 use passgate_server::{
-    build_internal_router, build_public_router, build_router, AppState, ServerConfig,
-    UpstreamTarget,
+    actions::policy::Policy, build_internal_router, build_public_router, build_router, control,
+    page::Page, AppState, Options, ServerConfig, UpstreamTarget,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -12,7 +12,11 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "passgate-server", about = "2-of-2 Passkey + PQC Macaroon capability proxy")]
+#[command(
+    name = "passgate-server",
+    about = "2-of-2 Passkey + PQC Macaroon capability proxy",
+    after_help = "Run `passgate-server passkey --help` as root to manage the Passkeys of the approval page, and `passgate-server action --help` to see and cancel approved actions."
+)]
 struct Args {
     /// Internal listener address (proxy, lease request/poll, admin). Keep on loopback/private net.
     #[arg(long, default_value = "127.0.0.1:8787")]
@@ -66,6 +70,32 @@ struct Args {
     /// Optional JSON file (mode 0600) to persist registered Passkeys and revoked jtis across restarts
     #[arg(long, env = "PASSGATE_STATE_FILE")]
     state_file: Option<PathBuf>,
+
+    /// Address of the static approval page, e.g. https://approve.example.com. Requests then carry a
+    /// signed link to it and come back as a pasted code; the local /approve page is not served
+    #[arg(long)]
+    page_url: Option<String>,
+
+    /// Key that signs the links to the page; made on first use (default: beside the state file)
+    #[arg(long)]
+    page_key_file: Option<PathBuf>,
+
+    /// Socket for `passgate-server passkey` and `action`, used only with --page-url. Only root gets
+    /// an answer
+    #[arg(long, default_value = control::DEFAULT_SOCKET)]
+    control_socket: PathBuf,
+
+    /// Policy for approved actions, changeable by root only (needs --page-url). See docs/approved-actions.md
+    #[arg(long)]
+    actions_file: Option<PathBuf>,
+
+    /// Remove /v1/admin/approve, so that only a Passkey can approve a lease
+    #[arg(long, env = "PASSGATE_DISABLE_ADMIN_APPROVE", default_value_t = false)]
+    disable_admin_approve: bool,
+
+    /// How long a lease request waits for an approval
+    #[arg(long, default_value_t = 300)]
+    lease_approval_window_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -74,13 +104,26 @@ struct UpstreamEntry {
     env_var: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
-    let args = Args::parse();
+    let after = || std::env::args().skip(1);
+    match after().next().as_deref() {
+        Some("passkey") => {
+            return Ok(control::passkey(control::PasskeyArgs::parse_from(after()))?);
+        }
+        Some("action") => return Ok(control::action(control::ActionArgs::parse_from(after()))?),
+        _ => {}
+    }
+    passgate_server::runtime()?.block_on(serve(Args::parse()))
+}
+
+async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.page_url.is_some() && (args.public_listen.is_some() || args.enable_register) {
+        return Err("--page-url replaces the local approval page: remove --public-listen and --enable-register".into());
+    }
 
     let dev_raw = fs::read_to_string(&args.devices_file)?;
     let dev_list: Vec<HybridPublicKey> = if dev_raw.trim_start().starts_with('[') {
@@ -118,7 +161,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => RootKey::generate(),
     };
 
-    let state = AppState::new(ServerConfig {
+    let page = match &args.page_url {
+        Some(url) => {
+            let state_file = args.state_file.as_ref().ok_or("--page-url needs --state-file")?;
+            let key_file = args
+                .page_key_file
+                .unwrap_or_else(|| state_file.with_file_name("page-signing-key"));
+            Some(Page::new(url, &key_file)?)
+        }
+        None => None,
+    };
+    let options = Options {
+        page,
+        actions: args.actions_file.as_deref().map(Policy::load).transpose()?,
+        disable_admin_approve: args.disable_admin_approve,
+        lease_window_secs: Some(args.lease_approval_window_secs),
+    };
+
+    let config = ServerConfig {
         public_base_url: args.public_base_url,
         rp_id: args.rp_id,
         max_lease_ttl_secs: args.max_lease_ttl_secs,
@@ -130,9 +190,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_file: args.state_file,
         enable_register: args.enable_register,
         public_rate_limit_per_min: args.public_rate_limit_per_min,
-    })?;
+    };
+    let state = AppState::with_options(config, options)?;
+    if args.page_url.is_some() {
+        control::serve(state.clone(), &args.control_socket, 0)?;
+    }
 
-    let internal_app = if args.public_listen.is_some() {
+    let internal_app = if args.public_listen.is_some() || args.page_url.is_some() {
         build_internal_router(state.clone())
     } else {
         build_router(state.clone())

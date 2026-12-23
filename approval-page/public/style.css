@@ -1,0 +1,28 @@
+:root { color-scheme: light dark; --add: #1a7f37; --del: #cf222e; --box: #8883; --go: #1a7f37; }
+@media (prefers-color-scheme: dark) { :root { --add: #56d364; --del: #ff7b72; } }
+body { font: 16px/1.45 system-ui, sans-serif; margin: 0; }
+main { max-width: 46rem; margin: 0 auto; padding: 1rem 1rem 3rem; }
+h1 { font-size: 1.35rem; }
+h2 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
+dl { display: grid; gap: .1rem; margin: 0; }
+dt { font-size: .8rem; opacity: .7; margin-top: .6rem; }
+dd { margin: 0; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+ul { margin: 0; padding: 0; list-style: none; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+li { padding-left: 2ch; text-indent: -2ch; }
+li::before { content: "\2022\00a0"; }
+blockquote { margin: 0; padding: .6rem .8rem; border-left: 4px solid var(--box); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff { font: 13px/1.5 ui-monospace, monospace; border: 1px solid var(--box); border-radius: 8px; padding: .5rem; }
+.diff div { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; padding-left: 4ch; text-indent: -4ch; }
+/* Marks above or below a letter must not reach into the lines around it. */
+.diff div, dd, li, blockquote { overflow: hidden; overflow: clip; }
+.diff .path { margin-top: .4rem; }
+.diff .same { opacity: .75; }
+.diff .add { color: var(--add); font-weight: 600; }
+.diff .del { color: var(--del); font-weight: 600; }
+.diff .file { font-weight: 700; margin-top: .6rem; }
+button, .button { display: block; box-sizing: border-box; width: 100%; margin-top: .8rem; padding: .9rem; border: 1px solid var(--box); border-radius: 10px; font: inherit; font-weight: 600; text-align: center; background: none; color: inherit; cursor: pointer; }
+button.go, .button.go { background: var(--go); color: #fff; }
+button:disabled { opacity: .5; }
+.code { font: 14px/1.4 ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; border: 1px solid var(--box); border-radius: 8px; padding: .7rem; }
+.big { font-size: 1.8rem; letter-spacing: .1em; text-align: center; }
+.error { border: 2px solid var(--del); border-radius: 10px; padding: .8rem; overflow-wrap: anywhere; }
